@@ -42,9 +42,10 @@ additional client settings.
 ```text
 Before creating a function, class, or module, call Priorart search_codebase
 with the absolute repository root. Prefer importing, extending, or refactoring
-a relevant existing symbol. Read the referenced source before reuse. If the
-index is absent, call refresh_index once, poll get_index_job until
-lexical_ready is true, and then search. A new worktree has its own index.
+a relevant existing symbol. Read the referenced source before reuse. A new
+worktree has its own index: the first search starts building it and returns
+INDEX_NOT_READY with job_id; poll get_index_job until lexical_ready is true,
+and then search again.
 ```
 
 ### 4. First-run tool flow
@@ -53,17 +54,33 @@ An agent should execute this sequence:
 
 1. Optionally call `list_workspaces` to discover configured or previously
    indexed paths. Discovery never changes the selected workspace.
-2. Call `refresh_index` with `repo="/absolute/path/to/repository"`.
-3. Save `data.job.job_id`. `data.submission` is `started` for a new job or
-   `joined` when an equivalent refresh is already active.
-4. Poll `get_index_job` with the same `repo` and `job_id` until
-   `data.job.lexical_ready` is `true`. Search can start while embeddings are
-   still running.
-5. Call `search_codebase` with the same absolute `repo`.
+2. Call `search_codebase` with `repo="/absolute/path/to/repository"`.
+3. If it returns `INDEX_NOT_READY` with `error.job_id`, the initial refresh is
+   already running: poll `get_index_job` with the same `repo` and that
+   `job_id` until `data.job.lexical_ready` is `true`, then search again.
+   Search can start while embeddings are still running. Without a `job_id`,
+   call `refresh_index` once and poll its `data.job.job_id`.
 
 Do not refresh before every search. The shared coordinator keeps jobs, file
 watchers, and model caches alive when an MCP stdio client restarts. A separate
-Git worktree is a separate workspace and needs one initial refresh.
+Git worktree is a separate workspace with its own index.
+
+### Workspace lifecycle
+
+Agents create and drop worktrees all the time, so the daemon keeps only
+active workspaces open:
+
+- A workspace without requests for `PRIORART_WORKSPACE_IDLE_SECONDS` is
+  closed: its watcher, job worker, and store connections are released. The
+  next request reopens it transparently; finished jobs stay answerable from
+  the on-disk journal. A workspace with a queued or running job is never
+  closed.
+- A workspace whose root is no longer a git worktree (deleted or pruned) is
+  closed at the next sweep, and once an hour the daemon deletes the stores of
+  every such worktree. `priorart gc` does the same on demand.
+- A quiet watcher doubles its polling delay from `PRIORART_WATCH_INTERVAL` up
+  to `PRIORART_WATCH_IDLE_INTERVAL`; a detected change or any request to that
+  workspace returns it to the base interval.
 
 ## Use Priorart from another MCP client
 
@@ -157,7 +174,7 @@ job is still a successful job lookup; inspect `data.job.failure` for `code`,
 | Code | Agent action |
 | --- | --- |
 | `REPOSITORY_NOT_SELECTED` | Retry with an absolute `repo`, or configure one `--repo` startup default |
-| `INDEX_NOT_READY` | Call `refresh_index`, then poll until `lexical_ready` |
+| `INDEX_NOT_READY` | With `job_id`: poll `get_index_job` until `lexical_ready`, then retry. Without it: call `refresh_index`, then poll until `lexical_ready` |
 | `INVALID_ARGUMENT` | Read each `violations[]` entry, correct every listed argument, and retry |
 | `WRITER_BUSY` | Wait for the external writer to finish, then retry `refresh_index` |
 | `REFRESH_FAILED` | Read the failure message, correct the cause, and submit another refresh |
@@ -219,6 +236,9 @@ Real environment variables have highest priority. There is no project-local
 | `PRIORART_INDEX_DIR` | `~/.priorart/indexes` | Root containing one derived SQLite index per canonical worktree and profile |
 | `PRIORART_DAEMON_SOCKET` | `~/.priorart/daemon.sock` | Shared coordinator Unix socket |
 | `PRIORART_WATCH_INTERVAL` | `2.0` | Source polling interval; `0` disables auto-refresh |
+| `PRIORART_WATCH_IDLE_INTERVAL` | `60.0` | Longest polling delay a quiet watcher backs off to |
+| `PRIORART_WATCH_CONTENT_INTERVAL` | `300.0` | Period of content-hash reconciliation for files with unchanged size and mtime |
+| `PRIORART_WORKSPACE_IDLE_SECONDS` | `900.0` | Idle time after which the daemon closes a workspace; `0` keeps every workspace open |
 | `PRIORART_SEARCH_DEADLINE_SECONDS` | `15.0` | End-to-end optional-stage search budget |
 | `PRIORART_CANDIDATE_LIMIT` | `50` | Fused candidates entering reranking |
 | `PRIORART_BASE_URL` / `PRIORART_API_KEY` | empty | Shared provider endpoint and bearer token |
@@ -259,6 +279,7 @@ uv run priorart index /absolute/path/to/repository
 uv run priorart search "retry failed provider calls" --repo /absolute/path/to/repository
 uv run priorart status --repo /absolute/path/to/repository
 uv run priorart workspaces
+uv run priorart gc
 ```
 
 ## Quality evaluation and development

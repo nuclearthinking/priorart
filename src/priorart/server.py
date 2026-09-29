@@ -30,13 +30,13 @@ INSTRUCTIONS = (
     "extending or refactoring an existing symbol over writing a duplicate. "
     "Pass the absolute repo of the current task to every repository-scoped tool. "
     "Results are hints: read the referenced file before reusing anything. "
-    "When a tool returns INDEX_NOT_READY, call refresh_index once, save the job id, "
-    "and poll get_index_job with the same repo until lexical_ready is true; searching "
-    "can begin before embeddings finish. Do not refresh before every search. "
-    "list_workspaces is discovery-only and never changes the selection. A newly "
-    "created git worktree or another checkout has its own separate, initially empty "
-    "index and needs one initial refresh. Tool errors and job failures include stable "
-    "codes and next_action fields for recovery."
+    "A newly created git worktree or another checkout has its own index: the first "
+    "search there starts building it and returns INDEX_NOT_READY with job_id; poll "
+    "get_index_job with the same repo and that job_id until lexical_ready is true, then "
+    "search again (searching can begin before embeddings finish). Without a job_id, call "
+    "refresh_index once and poll its job. Do not refresh before every search. "
+    "list_workspaces is discovery-only and never changes the selection. Tool errors and "
+    "job failures include stable codes and next_action fields for recovery."
 )
 
 

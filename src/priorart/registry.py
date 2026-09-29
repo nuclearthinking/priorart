@@ -12,7 +12,8 @@ the embedded and daemon paths return the same structured errors.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from .core import (
@@ -23,6 +24,7 @@ from .core import (
     Config,
     Job,
     PriorartError,
+    is_worktree_root,
     resolve_repo,
     validate_map_request,
     validate_search_request,
@@ -47,9 +49,13 @@ from .storage import (
     known_roots,
     open_reader,
     profile_id,
+    prune_dead_worktrees,
     store_path,
     worktree_dir,
 )
+
+# how often the daemon deletes the stores of worktrees that are gone
+GC_INTERVAL_SECONDS = 3600.0
 
 
 class RepoHandle:
@@ -83,6 +89,29 @@ class RepoHandle:
         self._init_mutex = threading.Lock()
         self._watcher_stop = None
         self._closed = False
+        self._wake = threading.Event()
+        self.last_used = time.monotonic()
+        self._last_wake = 0.0
+        # set by the registry: starts (or joins) the initial refresh when a
+        # search finds no published index
+        self.bootstrap: Callable[[], tuple[Job, str]] | None = None
+
+    def touch(self) -> None:
+        """Record a request and wake the watcher out of its idle backoff.
+
+        At most one wake per watch interval: a burst of searches must not
+        turn into one watcher tick per search.
+        """
+        now = time.monotonic()
+        self.last_used = now
+        if now - self._last_wake >= self.config.watch_interval:
+            self._last_wake = now
+            self._wake.set()
+
+    def busy(self) -> bool:
+        """True while an indexing job of this workspace is queued or running."""
+        jobs = self._jobs
+        return jobs is not None and jobs.active()
 
     def enable_auto_refresh(self, submit) -> None:
         """Start the background watcher if auto-freshness is configured."""
@@ -99,6 +128,8 @@ class RepoHandle:
                 interval=self.config.watch_interval,
                 debounce=self.config.watch_debounce,
                 content_interval=self.config.watch_content_interval,
+                idle_interval=self.config.watch_idle_interval,
+                wake=self._wake,
             )
 
     def _published_file_state(self) -> dict[str, tuple[int, int, str]] | None:
@@ -128,11 +159,7 @@ class RepoHandle:
         if reader is None or not published_epoch(reader, str(self.root)):
             if reader is not None:
                 reader.close()
-            raise PriorartError(
-                INDEX_NOT_READY,
-                f"the index of {self.root} is not built yet; run refresh_index first",
-                repo=str(self.root),
-            )
+            raise self._not_ready()
         fast = mode == "fast"
         deep = mode == "deep"
         # balanced keeps generative expansion off by default: one raw query
@@ -161,6 +188,36 @@ class RepoHandle:
         finally:
             reader.close()
 
+    def _not_ready(self) -> PriorartError:
+        """INDEX_NOT_READY carrying the initial refresh it already started.
+
+        A new worktree is the normal case for agents: the first search
+        starts indexing itself, so the agent only polls the returned job.
+        """
+        job_id = None
+        if self.bootstrap is not None:
+            try:
+                job_id = self.bootstrap()[0].job_id
+            except PriorartError:
+                job_id = None
+        if job_id is None:
+            return PriorartError(
+                INDEX_NOT_READY,
+                f"the index of {self.root} is not built yet; run refresh_index first",
+                repo=str(self.root),
+            )
+        return PriorartError(
+            INDEX_NOT_READY,
+            f"the index of {self.root} is not built yet; job {job_id} is building it, "
+            "poll get_index_job until lexical_ready, then retry",
+            repo=str(self.root),
+            job_id=job_id,
+            next_action=(
+                "Poll get_index_job with this repo and job_id until lexical_ready is true, "
+                "then retry this call."
+            ),
+        )
+
     def status(self) -> IndexSummary:
         reader = self.reader()
         if reader is None:
@@ -183,11 +240,7 @@ class RepoHandle:
         validate_map_request(limit)
         reader = self.reader()
         if reader is None:
-            raise PriorartError(
-                INDEX_NOT_READY,
-                f"the index of {self.root} is not built yet; run refresh_index first",
-                repo=str(self.root),
-            )
+            raise self._not_ready()
         try:
             return map_symbols_rows(reader, str(self.root), path_glob, limit, offset)
         finally:
@@ -292,6 +345,7 @@ class RuntimeRegistry:
         self._cache: EmbedCache | None = None
         self._job_owners: dict[str, RepoHandle] = {}
         self._mutex = threading.Lock()
+        self._next_gc = 0.0
 
     def resolve(self, repo: Path | str | None = None) -> RepoHandle:
         """Select exactly one repository for this call and return its handle."""
@@ -300,6 +354,10 @@ class RuntimeRegistry:
             if candidate.is_absolute() and candidate.exists():
                 with self._mutex:
                     cached = self._handles.get(candidate.resolve())
+                    if cached is not None:
+                        # touched under the lock: a sweep never closes a
+                        # handle a caller has just been given
+                        cached.touch()
                 if cached is not None:
                     return cached
         resolved = resolve_repo(
@@ -316,7 +374,11 @@ class RuntimeRegistry:
                 handle.enable_auto_refresh(
                     lambda paths, handle=handle: self.submit_refresh(handle, paths=paths)
                 )
+                handle.bootstrap = lambda handle=handle: self.submit_refresh(
+                    handle, include_submission=True
+                )
                 self._handles[root] = handle
+            handle.touch()
             return handle
 
     def _embed_cache(self) -> EmbedCache | None:
@@ -412,6 +474,43 @@ class RuntimeRegistry:
             "configured": [str(Path(repo)) for repo in self._defaults],
             "known_indexed": [str(root) for root in known_roots(self.config.index_dir)],
         }
+
+    def sweep(self, now: float | None = None) -> list[Path]:
+        """Close idle or vanished workspaces and prune stores of dead ones.
+
+        Agents open a worktree, work in it and drop it; without this every
+        workspace ever resolved keeps its watcher, jobs and connections for
+        the daemon's lifetime. A workspace with a queued or running job is
+        never closed. Git runs outside the registry lock. Returns the roots
+        whose handles were closed.
+        """
+        now = time.monotonic() if now is None else now
+        idle = self.config.workspace_idle_seconds
+        with self._mutex:
+            roots = list(self._handles)
+        dead = {root for root in roots if not is_worktree_root(root)}
+        with self._mutex:
+            stale = [
+                handle
+                for handle in self._handles.values()
+                if not handle.busy()
+                and (handle.root in dead or (idle > 0 and now - handle.last_used > idle))
+            ]
+            for handle in stale:
+                del self._handles[handle.root]
+            # the journal answers for jobs of closed handles
+            self._job_owners = {
+                job_id: owner for job_id, owner in self._job_owners.items() if owner not in stale
+            }
+            open_roots = list(self._handles)
+            gc_due = now >= self._next_gc
+            if gc_due:
+                self._next_gc = now + GC_INTERVAL_SECONDS
+        for handle in stale:
+            handle.close()
+        if gc_due:
+            prune_dead_worktrees(self.config.index_dir, is_worktree_root, keep=open_roots)
+        return [handle.root for handle in stale]
 
     def close(self) -> None:
         with self._mutex:

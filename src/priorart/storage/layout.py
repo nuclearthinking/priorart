@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 STORE_LAYOUT_VERSION = 1
@@ -64,17 +66,40 @@ def ensure_worktree_dir(index_root: Path, root: Path) -> Path:
     return directory
 
 
-def known_roots(index_root: Path) -> list[Path]:
-    """Canonical roots of every worktree this service has indexed."""
+def _marked_roots(index_root: Path) -> list[tuple[Path, Path]]:
+    """(worktree directory, recorded root) for every readable root marker."""
     index_root = Path(index_root)
-    roots: list[Path] = []
     if not index_root.exists():
-        return roots
+        return []
+    entries: list[tuple[Path, Path]] = []
     for marker in sorted(index_root.glob(f"v*/*/{ROOT_MARKER}")):
         try:
             root = Path(json.loads(marker.read_text(encoding="utf-8"))["root"])
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if root.exists():
-            roots.append(root)
-    return roots
+        entries.append((marker.parent, root))
+    return entries
+
+
+def known_roots(index_root: Path) -> list[Path]:
+    """Canonical roots of every worktree this service has indexed."""
+    return [root for _directory, root in _marked_roots(index_root) if root.exists()]
+
+
+def prune_dead_worktrees(
+    index_root: Path, is_live: Callable[[Path], bool], keep: Iterable[Path] = ()
+) -> list[Path]:
+    """Delete the stores of worktrees that are gone; return the removed roots.
+
+    Agents create and drop worktrees constantly; a store whose root is no
+    longer a git worktree can never be used again and only takes disk.
+    Roots in ``keep`` (open workspaces) are never touched.
+    """
+    kept = {Path(root) for root in keep}
+    removed: list[Path] = []
+    for directory, root in _marked_roots(index_root):
+        if root in kept or is_live(root):
+            continue
+        shutil.rmtree(directory, ignore_errors=True)
+        removed.append(root)
+    return removed

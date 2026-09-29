@@ -17,9 +17,10 @@ from typing import Annotated
 
 import typer
 
-from .core import FINAL_STATES, Config, PriorartError
+from .core import FINAL_STATES, Config, PriorartError, is_worktree_root
 from .registry import RuntimeRegistry
 from .retrieval import format_report
+from .storage import prune_dead_worktrees
 
 app = typer.Typer(help="Local agentic code search: find existing symbols before writing new code.")
 daemon_app = typer.Typer(
@@ -120,6 +121,15 @@ def workspaces() -> None:
     for origin, entries in registry.workspaces().items():
         if entries:
             typer.echo(f"{origin}: " + ", ".join(entries))
+
+
+@app.command()
+def gc() -> None:
+    """Delete the stores of worktrees that no longer exist."""
+    removed = prune_dead_worktrees(Config().index_dir, is_worktree_root)
+    for root in removed:
+        typer.echo(f"removed: {root}")
+    typer.echo(f"{len(removed)} stale store(s) removed")
 
 
 @app.command()

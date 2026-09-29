@@ -24,6 +24,9 @@ from priorart.core import (
 
 SCHEMA_VERSION = 7
 
+# upper bound for the WAL file left behind after a checkpoint
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
+
 SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -200,6 +203,9 @@ def open_reader(store_path: Path, profile: StoreProfile) -> sqlite3.Connection |
 def _connect(store_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(store_path, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
+    # without a limit the WAL file keeps the size of the largest transaction
+    # (a full vector publication) for as long as any connection stays open
+    conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.enable_load_extension(True)  # noqa: FBT003 - sqlite3 positional-only API

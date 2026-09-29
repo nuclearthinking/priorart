@@ -76,3 +76,12 @@ def git_toplevel(path: Path) -> Path | None:
         return Path(out).resolve()
     except OSError:
         return None
+
+
+def is_worktree_root(root: Path) -> bool:
+    """True while ``root`` is still the top level of a git worktree.
+
+    False for a deleted directory and for a pruned worktree whose directory
+    survived but whose git metadata is gone.
+    """
+    return git_toplevel(Path(root)) == Path(root)

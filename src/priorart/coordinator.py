@@ -57,6 +57,8 @@ from priorart.retrieval import IndexSummary, SearchReport
 PROTOCOL_VERSION = 4
 DEFAULT_SOCKET = "~/.priorart/daemon.sock"
 _HANDSHAKE_TIMEOUT = 10.0
+# how often the daemon closes idle workspaces and prunes dead stores
+SWEEP_INTERVAL = 60.0
 
 # Operations whose repeat after a broken transport link is provably safe:
 # reads and the idempotent cancel. ``refresh`` is absent on purpose: a resend
@@ -129,6 +131,10 @@ def serve(config, socket_path: Path, *, stop_event=None, ready_event=None) -> No
     listener.settimeout(0.5)
     stop = stop_event if stop_event is not None else threading.Event()
     connections: list[tuple[socket.socket, threading.Thread]] = []
+    janitor = threading.Thread(
+        target=_sweep_until, args=(registry, stop), daemon=True, name="priorart-sweep"
+    )
+    janitor.start()
     if ready_event is not None:
         ready_event.set()
     try:
@@ -158,9 +164,20 @@ def serve(config, socket_path: Path, *, stop_event=None, ready_event=None) -> No
         # during the drain window, and removing the socket from under it
         # would orphan it (its flock still held, its socket gone)
         path.unlink(missing_ok=True)
+        stop.set()
+        janitor.join()
         registry.close()
         # release the singleton claim so a restarted daemon can take it
         os.close(lock_fd)
+
+
+def _sweep_until(registry: RuntimeRegistry, stop: threading.Event) -> None:
+    """Housekeeping thread: the first sweep runs at start, then periodically."""
+    while True:
+        with contextlib.suppress(Exception):
+            registry.sweep()
+        if stop.wait(SWEEP_INTERVAL):
+            return
 
 
 def _serve_connection(

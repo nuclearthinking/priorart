@@ -919,12 +919,11 @@ def test_mcp_from_foreign_cwd_with_explicit_repo(tmp_path, monkeypatch):
         mcp.call_tool("search_codebase", {"query": "workspace_target", "repo": str(repo)})
     )
     assert result.is_error is True  # INDEX_NOT_READY: not indexed yet
-    assert result.structured_content["error"]["code"] == INDEX_NOT_READY
-
-    result = asyncio.run(mcp.call_tool("refresh_index", {"repo": str(repo)}))
-    assert result.is_error is False
-    assert result.structured_content["data"]["submission"] == "started"
-    job_id = result.structured_content["data"]["job"]["job_id"]
+    error = result.structured_content["error"]
+    assert error["code"] == INDEX_NOT_READY
+    # the first search already started the initial refresh: poll it
+    job_id = error["job_id"]
+    assert "get_index_job" in error["next_action"]
     while True:
         result = asyncio.run(mcp.call_tool("get_index_job", {"job_id": job_id, "repo": str(repo)}))
         if result.structured_content["data"]["job"]["state"] in FINAL_STATES:

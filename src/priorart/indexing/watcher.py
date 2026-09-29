@@ -48,16 +48,22 @@ def start_watcher(  # noqa: PLR0913 - explicit collaborator set
     interval: float,
     debounce: float,
     content_interval: float,
+    idle_interval: float | None = None,
+    wake: threading.Event | None = None,
 ) -> StopFn:
     """Start one daemon watcher thread; the returned callable stops it.
 
-    Stopping joins the thread: an in-flight tick must finish before the
-    caller tears down what that tick might still be using.
+    Quiet ticks double the poll delay up to ``idle_interval`` (default: no
+    backoff); a detected change or a set ``wake`` event returns it to
+    ``interval``. Stopping joins the thread: an in-flight tick must finish
+    before the caller tears down what that tick might still be using.
     """
     stop = threading.Event()
+    wake = wake if wake is not None else threading.Event()
+    delays = (interval, max(interval, idle_interval or interval))
     thread = threading.Thread(
         target=_loop,
-        args=(Path(root), repo, open_state, submit, interval, debounce, content_interval, stop),
+        args=(Path(root), repo, open_state, submit, delays, debounce, content_interval, stop, wake),
         daemon=True,
         name=f"priorart-watch-{Path(root).name}",
     )
@@ -65,14 +71,17 @@ def start_watcher(  # noqa: PLR0913 - explicit collaborator set
 
     def stop_and_join() -> None:
         stop.set()
+        wake.set()
         thread.join(timeout=30)
 
     return stop_and_join
 
 
-def _loop(  # noqa: C901, PLR0913, PLR0915, PLR0917 - thread body takes its explicit collaborators
-    root, repo, open_state, submit, interval, debounce, content_interval, stop
+def _loop(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - thread body takes its explicit collaborators
+    root, repo, open_state, submit, delays, debounce, content_interval, stop, wake
 ):
+    interval = delays[0]
+    delay = interval
     seen_stat: dict[str, Stat] = {}
     sticky_suspects: set[str] = set()
     deleted_seen = False
@@ -85,7 +94,13 @@ def _loop(  # noqa: C901, PLR0913, PLR0915, PLR0917 - thread body takes its expl
     failures = 0
     retry_ready = 0.0
     last_content = time.monotonic()
-    while not stop.wait(interval):
+    while True:
+        woken = wake.wait(delay)
+        wake.clear()
+        if stop.is_set():
+            return
+        # quiet by default; a change below or an access wake-up resets it
+        delay = _next_delay(delay, delays, reset=woken)
         now = time.monotonic()
         try:
             known = open_state()
@@ -116,6 +131,7 @@ def _loop(  # noqa: C901, PLR0913, PLR0915, PLR0917 - thread body takes its expl
             # a new edit arrived: the quiet period starts over; the edited
             # paths are publishable again and a fresh edit must not wait
             # out a backoff armed by older, unrelated failures
+            delay = interval
             last_change = now
             submitted = False
             unpublishable -= changed_now
@@ -157,6 +173,12 @@ def _loop(  # noqa: C901, PLR0913, PLR0915, PLR0917 - thread body takes its expl
             submitted = True
             submitted_stat = dict(seen_stat)
             submitted_paths = set(pending)
+
+
+def _next_delay(delay: float, delays: tuple[float, float], *, reset: bool) -> float:
+    """Poll delay after a tick: doubled while quiet, capped, reset on activity."""
+    interval, idle_interval = delays
+    return interval if reset else min(delay * 2, idle_interval)
 
 
 def _retry_ready_at(now: float, interval: float, failures: int) -> float:

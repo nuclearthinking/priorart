@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS vectors (
 
 _CHUNK = 400
 
+# upper bound for the WAL file left behind after a checkpoint
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
+
 
 def input_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
@@ -54,6 +57,7 @@ class EmbedCache:
         conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute(_SCHEMA)
             conn.commit()

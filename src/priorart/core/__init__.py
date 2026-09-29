@@ -26,7 +26,7 @@ from .errors import (
     WORKSPACE_SCOPE_MISMATCH,
     PriorartError,
 )
-from .git import git_ls_files, git_output
+from .git import git_ls_files, git_output, is_worktree_root
 from .jobs import (
     ACTIVE_STATES,
     FAILURE_JOB_INTERRUPTED,
@@ -100,6 +100,7 @@ __all__ = [
     "code_identity",
     "git_ls_files",
     "git_output",
+    "is_worktree_root",
     "mode_covers",
     "new_job_id",
     "resolve_repo",

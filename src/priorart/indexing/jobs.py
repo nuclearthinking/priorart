@@ -115,6 +115,11 @@ class JobManager:
         with self._mutex:
             return self._jobs.get(job_id)
 
+    def active(self) -> bool:
+        """True while any job is queued or running."""
+        with self._mutex:
+            return any(job.state in ACTIVE_STATES for job in self._jobs.values())
+
     def cancel(self, job_id: str) -> Job | None:
         """Request cancellation; the worker acts on it between work units."""
         with self._publication_lock, self._mutex:

@@ -2,7 +2,7 @@
 inter-process ownership locks.
 
 Public surface: ``worktree_dir``, ``profile_id``, ``store_path``,
-``ensure_worktree_dir``, ``known_roots``, ``StoreProfile``,
+``ensure_worktree_dir``, ``known_roots``, ``prune_dead_worktrees``, ``StoreProfile``,
 ``initialize_writer``, ``open_reader``, ``FileLock``, ``SCHEMA_VERSION``.
 """
 
@@ -14,6 +14,7 @@ from .layout import (
     ensure_worktree_dir,
     known_roots,
     profile_id,
+    prune_dead_worktrees,
     store_path,
     worktree_dir,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "known_roots",
     "open_reader",
     "profile_id",
+    "prune_dead_worktrees",
     "store_path",
     "worktree_dir",
 ]

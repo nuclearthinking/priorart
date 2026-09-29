@@ -32,6 +32,7 @@ def _watch_config(tmp_path: Path):
         watch_interval=0.05,
         watch_debounce=0.15,
         watch_content_interval=0.1,
+        watch_idle_interval=0.05,
     )
 
 

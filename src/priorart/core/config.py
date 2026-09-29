@@ -72,12 +72,28 @@ class Config(BaseSettings):
         ge=0,
         description="Quiet period in seconds before detected changes trigger a refresh",
     )
+    watch_idle_interval: float = Field(
+        default=60.0,
+        gt=0,
+        description=(
+            "Longest polling delay in seconds: quiet ticks double the delay from "
+            "watch_interval up to this value; a change or a request resets it"
+        ),
+    )
     watch_content_interval: float = Field(
-        default=30.0,
+        default=300.0,
         gt=0,
         description=(
             "Period in seconds for content-hash reconciliation of files whose "
             "size and mtime did not change"
+        ),
+    )
+    workspace_idle_seconds: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            "The daemon closes a workspace (its watcher, jobs and store connections) "
+            "after this many seconds without requests; 0 keeps every workspace open"
         ),
     )
     search_deadline_seconds: float = Field(
