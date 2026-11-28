@@ -242,6 +242,8 @@ async def _assert_search_tool_contract(session: ClientSession) -> None:
         "full_signature",
         "docstring",
         "source_role",
+        "visibility",
+        "ref_count",
         "score",
     }
 

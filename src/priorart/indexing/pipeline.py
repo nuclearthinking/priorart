@@ -272,8 +272,8 @@ def _replace_symbols(conn, repo: str, item: _Staged) -> None:
         conn.execute(
             "INSERT INTO symbols (repo, path, name, qualname, kind, lang, line, end_line, "
             "signature, full_signature, docstring, body, search_text, embed_text, embed_key, "
-            "source_role) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "source_role, visibility) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 repo,
                 symbol.path,
@@ -291,6 +291,7 @@ def _replace_symbols(conn, repo: str, item: _Staged) -> None:
                 symbol.embed_text,
                 _embed_key(symbol.embed_text),
                 source_role(symbol.path),
+                symbol.visibility,
             ),
         )
 

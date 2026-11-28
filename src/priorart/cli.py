@@ -90,11 +90,17 @@ def search(
     query: Annotated[str, typer.Argument(help="What to implement or find.")],
     repo: Annotated[Path | None, typer.Option("--repo")] = None,
     k: Annotated[int, typer.Option("--k", "-k", min=1)] = 10,
+    path_glob: Annotated[
+        str | None, typer.Option("--path-glob", help="Restrict results to matching paths.")
+    ] = None,
+    lang: Annotated[
+        str | None, typer.Option("--lang", help="Restrict results to one language.")
+    ] = None,
 ) -> None:
     registry = _registry()
     try:
         handle = registry.resolve(_absolute(repo))
-        report = handle.search(query, k=k)
+        report = handle.search(query, k=k, path_glob=path_glob, lang=lang)
     except PriorartError as err:
         _fail(err)
     finally:

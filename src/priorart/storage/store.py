@@ -22,7 +22,7 @@ from priorart.core import (
     PriorartError,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # upper bound for the WAL file left behind after a checkpoint
 WAL_SIZE_LIMIT = 64 * 1024 * 1024
@@ -71,26 +71,33 @@ SCHEMA_STATEMENTS = (
         search_text TEXT NOT NULL,
         embed_text TEXT NOT NULL,
         embed_key TEXT NOT NULL DEFAULT '',
-        source_role TEXT NOT NULL DEFAULT 'unknown'
+        source_role TEXT NOT NULL DEFAULT 'unknown',
+        visibility TEXT NOT NULL DEFAULT 'public'
     )""",
     """CREATE INDEX IF NOT EXISTS symbols_repo_path ON symbols(repo, path)""",
     """CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
+        qualname,
+        path,
+        signature,
+        docstring,
         search_text,
         content='symbols',
         content_rowid='id',
         tokenize='porter unicode61'
     )""",
     """CREATE TRIGGER IF NOT EXISTS symbols_ai AFTER INSERT ON symbols BEGIN
-        INSERT INTO symbols_fts(rowid, search_text) VALUES (new.id, new.search_text);
+        INSERT INTO symbols_fts(rowid, qualname, path, signature, docstring, search_text)
+        VALUES (new.id, new.qualname, new.path, new.signature, new.docstring, new.search_text);
     END""",
     """CREATE TRIGGER IF NOT EXISTS symbols_ad AFTER DELETE ON symbols BEGIN
-        INSERT INTO symbols_fts(symbols_fts, rowid, search_text)
-        VALUES ('delete', old.id, old.search_text);
+        INSERT INTO symbols_fts(symbols_fts, rowid, qualname, path, signature, docstring, search_text)
+        VALUES ('delete', old.id, old.qualname, old.path, old.signature, old.docstring, old.search_text);
     END""",
     """CREATE TRIGGER IF NOT EXISTS symbols_au AFTER UPDATE ON symbols BEGIN
-        INSERT INTO symbols_fts(symbols_fts, rowid, search_text)
-        VALUES ('delete', old.id, old.search_text);
-        INSERT INTO symbols_fts(rowid, search_text) VALUES (new.id, new.search_text);
+        INSERT INTO symbols_fts(symbols_fts, rowid, qualname, path, signature, docstring, search_text)
+        VALUES ('delete', old.id, old.qualname, old.path, old.signature, old.docstring, old.search_text);
+        INSERT INTO symbols_fts(rowid, qualname, path, signature, docstring, search_text)
+        VALUES (new.id, new.qualname, new.path, new.signature, new.docstring, new.search_text);
     END""",
     """CREATE TABLE IF NOT EXISTS jobs (
         job_id TEXT PRIMARY KEY,

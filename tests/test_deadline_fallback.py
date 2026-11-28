@@ -264,5 +264,43 @@ def test_fallback_survives_reranker_failure(tmp_path):
         assert report.candidates
         assert any("reranker endpoint down" in warning for warning in report.warnings)
         assert report.candidates[0].qualname == "owner_handler"
+        assert "rerank" not in report.stages_used
+    finally:
+        registry.close()
+
+
+def test_stages_used_reports_expand_dense_and_rerank_when_successful(tmp_path, monkeypatch):
+    repo = _repo_with(tmp_path / "repo")
+
+    def healthy_embed(texts, *, query=False):
+        return [b"\x00\x00\x80?" * 4] * len(texts), None
+
+    def healthy_expand(query):
+        return ["owner_handler"], None
+
+    def healthy_rerank(query, documents):
+        return [(idx, float(len(documents) - idx)) for idx in range(len(documents))], None
+
+    import priorart.models
+
+    monkeypatch.setattr(priorart.models, "make_embedder", lambda config: healthy_embed)
+    registry = RuntimeRegistry(make_config(tmp_path, embed_model="embed"))
+    try:
+        handle = _wait_jobs(registry, repo)
+        reader = handle.reader()
+        try:
+            report = search(
+                reader,
+                str(handle.root),
+                "owner handler",
+                k=5,
+                expand_fn=healthy_expand,
+                embed_fn=healthy_embed,
+                rerank_fn=healthy_rerank,
+                exact_dispatch=False,
+            )
+        finally:
+            reader.close()
+        assert report.stages_used == ["expand", "lexical", "dense", "rerank"]
     finally:
         registry.close()

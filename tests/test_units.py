@@ -57,38 +57,68 @@ class _FakeResponse:
 def test_post_json_sends_bearer_and_parses_response(monkeypatch):
     seen = {}
 
-    def fake_post(url, json=None, headers=None, timeout=None):
-        seen.update(url=url, body=json, headers=headers, timeout=timeout)
-        return _FakeResponse({"ok": True})
+    class _FakeClient:
+        def post(self, url, json=None, headers=None, timeout=None):
+            seen.update(url=url, body=json, headers=headers, timeout=timeout)
+            return _FakeResponse({"ok": True})
 
-    monkeypatch.setattr(httputil.httpx, "post", fake_post)
+    httputil.reset_cooldowns()
+    monkeypatch.setattr(httputil, "_http_client", _FakeClient)
     result = httputil.post_json("http://unit.example/v1", {"a": 1}, "secret", timeout=7)
     assert result == {"ok": True}
     assert seen["url"] == "http://unit.example/v1"
     assert seen["body"] == {"a": 1}
-    assert seen["timeout"] == 7
+    assert seen["timeout"] == httpx.Timeout(7, connect=httputil.CONNECT_TIMEOUT_SECONDS)
     assert seen["headers"]["authorization"] == "Bearer secret"
     assert seen["headers"]["content-type"] == "application/json"
 
 
 def test_post_json_without_key_has_no_auth_header(monkeypatch):
-    monkeypatch.setattr(
-        httputil.httpx,
-        "post",
-        lambda url, json=None, headers=None, timeout=None: _FakeResponse({"ok": True}),
-    )
+    class _FakeClient:
+        def post(self, url, json=None, headers=None, timeout=None):
+            return _FakeResponse({"ok": True})
+
+    httputil.reset_cooldowns()
+    monkeypatch.setattr(httputil, "_http_client", _FakeClient)
     result = httputil.post_json("http://unit.example/v1", {}, None, timeout=1)
     assert result == {"ok": True}
     assert httputil.auth_headers(None) == {"content-type": "application/json"}
 
 
-def test_post_json_propagates_http_error(monkeypatch):
-    def failing_post(url, **kwargs):
-        raise httpx.ConnectError("connection refused")
+def test_post_json_propagates_http_error_and_arms_cooldown(monkeypatch):
+    calls = 0
 
-    monkeypatch.setattr(httputil.httpx, "post", failing_post)
-    with pytest.raises(httpx.ConnectError):
-        httputil.post_json("http://unit.example/v1", {}, None, timeout=1)
+    class _FailingClient:
+        def post(self, url, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise httpx.ConnectError("connection refused")
+
+    httputil.reset_cooldowns()
+    monkeypatch.setattr(httputil, "_http_client", _FailingClient)
+    try:
+        with pytest.raises(httpx.ConnectError):
+            httputil.post_json("http://unit.example/v1/embeddings", {}, None, timeout=1)
+        with pytest.raises(httputil.ProviderCooldownError):
+            httputil.post_json("http://unit.example/v1/rerank", {}, None, timeout=1)
+        assert calls == 1
+        with pytest.raises(httpx.ConnectError):
+            httputil.post_json(
+                "http://unit.example/v1/rerank", {}, None, timeout=1, use_cooldown=False
+            )
+        assert calls == 2
+    finally:
+        httputil.reset_cooldowns()
+
+
+def test_http_client_reuses_pooled_instance():
+    httputil.close_http_client()
+    try:
+        first = httputil._http_client()
+        second = httputil._http_client()
+        assert first is second
+    finally:
+        httputil.close_http_client()
 
 
 def test_make_embedder_requires_config(tmp_path):

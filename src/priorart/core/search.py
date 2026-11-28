@@ -17,6 +17,20 @@ SearchIntent = Literal["implementation", "tests", "any"]
 
 SEARCH_MODES: tuple[str, ...] = ("fast", "balanced", "deep")
 SEARCH_INTENTS: tuple[str, ...] = ("implementation", "tests", "any")
+SEARCH_LANGS: tuple[str, ...] = (
+    "c",
+    "cpp",
+    "csharp",
+    "go",
+    "java",
+    "javascript",
+    "php",
+    "python",
+    "ruby",
+    "rust",
+    "tsx",
+    "typescript",
+)
 
 
 def _is_count(value: object) -> bool:
@@ -37,11 +51,11 @@ def _invalid(message: str, violations: list[dict], *, retry_all: bool = True) ->
     )
 
 
-def validate_search_request(k: int, mode: str, intent: str) -> None:
+def validate_search_request(k: int, mode: str, intent: str, *, lang: str | None = None) -> None:
     """Validate search arguments in one pass, reporting every violation.
 
     Raises ``INVALID_ARGUMENT`` with an ordered ``violations`` list covering
-    ``k``, ``mode`` and ``intent`` together.
+    ``k``, ``mode``, ``intent`` and ``lang`` together.
     """
     violations: list[dict] = []
     if not _is_count(k) or k < 1:
@@ -50,6 +64,8 @@ def validate_search_request(k: int, mode: str, intent: str) -> None:
         violations.append({"field": "mode", "input": mode, "accepted": list(SEARCH_MODES)})
     if intent not in SEARCH_INTENTS:
         violations.append({"field": "intent", "input": intent, "accepted": list(SEARCH_INTENTS)})
+    if lang is not None and lang not in SEARCH_LANGS:
+        violations.append({"field": "lang", "input": lang, "accepted": list(SEARCH_LANGS)})
     if violations:
         raise _invalid("invalid search arguments", violations)
 

@@ -20,7 +20,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 from pydantic import Field
 
-from .core import FINAL_STATES, SEARCH_INTENTS, SEARCH_MODES, Config, Envelope, PriorartError
+from .core import (
+    FINAL_STATES,
+    SEARCH_INTENTS,
+    SEARCH_LANGS,
+    SEARCH_MODES,
+    Config,
+    Envelope,
+    PriorartError,
+)
 from .registry import RuntimeRegistry
 from .retrieval import format_report, format_status
 
@@ -52,6 +60,8 @@ class _SearchCandidate(TypedDict):
     full_signature: str
     docstring: str
     source_role: str
+    visibility: str
+    ref_count: int
     score: float
 
 
@@ -60,6 +70,8 @@ class _SearchData(TypedDict):
     k: int
     mode: str
     intent: str
+    path_glob: str | None
+    lang: str | None
     degradation_reasons: list[str]
     candidates: list[_SearchCandidate]
 
@@ -117,7 +129,7 @@ def build_server(
     mcp = MCPServer("priorart", instructions=INSTRUCTIONS, lifespan=lifespan)
 
     @mcp.tool()
-    def search_codebase(
+    def search_codebase(  # noqa: PLR0913, PLR0917 - MCP tool parameters are flat schema fields
         query: Annotated[
             str,
             Field(
@@ -163,6 +175,22 @@ def build_server(
                 json_schema_extra={"enum": list(SEARCH_INTENTS)},
             ),
         ] = "implementation",
+        path_glob: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional glob restricting candidate paths, e.g. 'src/pkg/**' or '*.rs'."
+                ),
+                examples=["src/**"],
+            ),
+        ] = None,
+        lang: Annotated[
+            str | None,
+            Field(
+                description="Optional language filter for indexed symbols.",
+                json_schema_extra={"enum": list(SEARCH_LANGS)},
+            ),
+        ] = None,
     ) -> Annotated[CallToolResult, SearchSuccessPayload]:
         """Search the repository for symbols relevant to a feature or task.
 
@@ -174,7 +202,7 @@ def build_server(
         language search. Prefer extending an existing symbol over writing a
         duplicate.
         """
-        return _guard_repo(_search, registry, repo, query, k, mode, intent)
+        return _guard_repo(_search, registry, repo, query, k, mode, intent, path_glob, lang)
 
     @mcp.tool()
     def map_symbols(
@@ -326,10 +354,12 @@ def _success_text(envelope: Envelope, body: str) -> str:
     return "\n".join(lines)
 
 
-def _search(_registry, handle, query, k, mode, intent) -> tuple[Envelope, str]:
-    # mode/intent/k validation lives in RepoHandle.search: one structured
+def _search(  # noqa: PLR0913, PLR0917 - mirrors search_codebase MCP tool parameters
+    _registry, handle, query, k, mode, intent, path_glob, lang
+) -> tuple[Envelope, str]:
+    # mode/intent/k/lang validation lives in RepoHandle.search: one structured
     # guard shared by the embedded and daemon paths
-    report = handle.search(query, k=k, mode=mode, intent=intent)
+    report = handle.search(query, k=k, mode=mode, intent=intent, path_glob=path_glob, lang=lang)
     index_block = {
         "repo": str(handle.root),
         "index_epoch": report.epoch,
@@ -347,6 +377,8 @@ def _search(_registry, handle, query, k, mode, intent) -> tuple[Envelope, str]:
             "k": k,
             "mode": mode,
             "intent": intent,
+            "path_glob": path_glob,
+            "lang": lang,
             "degradation_reasons": report.degradation_reasons,
             "candidates": [candidate.payload() for candidate in report.candidates],
         },

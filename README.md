@@ -125,7 +125,7 @@ Read the schema instead of guessing argument values.
 
 | Tool | Important inputs | Result and use |
 | --- | --- | --- |
-| `search_codebase` | `query`, absolute `repo`, `k`, `mode`, `intent` | Ranked symbols with path, line, signature, role, stages, and degradation reasons |
+| `search_codebase` | `query`, absolute `repo`, `k`, `mode`, `intent`, optional `path_glob`, optional `lang` | Ranked symbols with path, line, signature, role, visibility, ref count, stages, and degradation reasons |
 | `map_symbols` | absolute `repo`, `path_glob`, `limit`, `cursor` | Paginated symbol inventory for a path or component |
 | `refresh_index` | absolute `repo`, optional `rebuild`, optional `paths` | Non-blocking job plus `submission: started\|joined` |
 | `get_index_job` | absolute `repo`, `job_id` | Job phase, counters, lexical/dense readiness, epoch, and structured failure |
@@ -258,7 +258,7 @@ only source of truth.
 ## Index and search behavior
 
 - Git repositories index `git ls-files`; dirty tracked content is read from the
-  working tree. Non-Git directories use a filtered filesystem walk.
+  working tree. Non-Git directories are rejected with a diagnosable error.
 - Symlinks are skipped during capture so indexing cannot read source outside
   the repository.
 - The lexical epoch is committed atomically and becomes searchable before

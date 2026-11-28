@@ -30,7 +30,12 @@ def probe_endpoints(config: Config) -> dict[str, str]:
             report[name] = "not configured"
             continue
         try:
-            post_json(*_probe_request(name, config, url), key, timeout=PROBE_TIMEOUT_SECONDS)
+            post_json(
+                *_probe_request(name, config, url),
+                key,
+                timeout=PROBE_TIMEOUT_SECONDS,
+                use_cooldown=False,
+            )
             report[name] = f"reachable ({auth})"
         except httpx.HTTPStatusError:
             report[name] = f"reachable ({auth}; probe rejected, endpoint answered)"

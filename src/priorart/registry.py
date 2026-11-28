@@ -150,11 +150,18 @@ class RepoHandle:
         """Open the published store for one call, or ``None`` when absent."""
         return open_reader(self.store, self.profile)
 
-    def search(
-        self, query: str, k: int = 10, mode: str = "balanced", intent: str = "implementation"
+    def search(  # noqa: PLR0913 - explicit search contract arguments
+        self,
+        query: str,
+        k: int = 10,
+        mode: str = "balanced",
+        intent: str = "implementation",
+        *,
+        path_glob: str | None = None,
+        lang: str | None = None,
     ):
         # one structured guard shared by the embedded and daemon paths
-        validate_search_request(k, mode, intent)
+        validate_search_request(k, mode, intent, lang=lang)
         reader = self.reader()
         if reader is None or not published_epoch(reader, str(self.root)):
             if reader is not None:
@@ -166,7 +173,7 @@ class RepoHandle:
         # embedding plus cheap lexical variants; deep enables the bounded
         # generative expansion and embeds all variants
         try:
-            return search(
+            report = search(
                 reader,
                 str(self.root),
                 query,
@@ -184,9 +191,32 @@ class RepoHandle:
                 # fast mode skips models on purpose: no dense channel is
                 # expected, so its absence is neither a warning nor degraded
                 dense_expected=not fast,
+                path_glob=path_glob,
+                lang=lang,
             )
         finally:
             reader.close()
+        self._trigger_stale_refresh(report)
+        return report
+
+    def _trigger_stale_refresh(self, report) -> None:
+        """Stale-while-revalidate: start a background refresh when HEAD moved."""
+        if (
+            self.bootstrap is None
+            or self.config.watch_interval <= 0
+            or not report.head
+            or not report.current_head
+            or report.head == report.current_head
+        ):
+            return
+        try:
+            job, submission = self.bootstrap()
+        except (PriorartError, RuntimeError):
+            return
+        report.warnings.append(
+            f"index head {report.head[:8]} lags HEAD {report.current_head[:8]}; "
+            f"background refresh job {job.job_id} ({submission})"
+        )
 
     def _not_ready(self) -> PriorartError:
         """INDEX_NOT_READY carrying the initial refresh it already started.

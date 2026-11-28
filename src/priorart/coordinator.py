@@ -265,6 +265,8 @@ def _op_search(registry, request):
         k=request.get("k", 10),
         mode=request.get("mode", "balanced"),
         intent=request.get("intent", "implementation"),
+        path_glob=request.get("path_glob"),
+        lang=request.get("lang"),
     )
     return report.payload()
 
@@ -567,12 +569,26 @@ class RemoteHandle:
         self.root = Path(root)
         self._registry = registry
 
-    def search(
-        self, query: str, k: int = 10, mode: str = "balanced", intent: str = "implementation"
+    def search(  # noqa: PLR0913 - mirrors RepoHandle.search contract
+        self,
+        query: str,
+        k: int = 10,
+        mode: str = "balanced",
+        intent: str = "implementation",
+        *,
+        path_glob: str | None = None,
+        lang: str | None = None,
     ):
         return SearchReport.from_payload(
             self._registry.call_op(
-                "search", repo=str(self.root), query=query, k=k, mode=mode, intent=intent
+                "search",
+                repo=str(self.root),
+                query=query,
+                k=k,
+                mode=mode,
+                intent=intent,
+                path_glob=path_glob,
+                lang=lang,
             )
         )
 

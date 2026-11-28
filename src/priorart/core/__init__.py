@@ -49,6 +49,7 @@ from .jobs import (
 from .resolver import ResolvedRepo, canonical_root, resolve_repo
 from .search import (
     SEARCH_INTENTS,
+    SEARCH_LANGS,
     SEARCH_MODES,
     SearchIntent,
     SearchMode,
@@ -86,6 +87,7 @@ __all__ = [
     "REPOSITORY_NOT_FOUND",
     "REPOSITORY_NOT_SELECTED",
     "SEARCH_INTENTS",
+    "SEARCH_LANGS",
     "SEARCH_MODES",
     "WORKSPACE_SCOPE_MISMATCH",
     "Config",

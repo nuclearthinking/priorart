@@ -72,6 +72,8 @@ class Candidate:
     body: str
     source_role: str
     score: float
+    visibility: str = "public"
+    ref_count: int = 0
 
     def payload(self) -> dict:
         """Wire form without the body: adapters never rerank client-side."""
@@ -87,6 +89,8 @@ class Candidate:
             "full_signature": self.full_signature,
             "docstring": self.docstring,
             "source_role": self.source_role,
+            "visibility": self.visibility,
+            "ref_count": self.ref_count,
             "score": self.score,
         }
 
@@ -106,14 +110,18 @@ class Candidate:
             body="",
             source_role=payload["source_role"],
             score=payload["score"],
+            visibility=payload.get("visibility", "public"),
+            ref_count=payload.get("ref_count", 0),
         )
 
 
 _COLUMNS = (
     "id, path, name, qualname, kind, lang, line, end_line, signature, full_signature, "
-    "docstring, body, source_role"
+    "docstring, body, source_role, visibility"
 )
 _ROLE_COLUMN = 12
+_FTS_WEIGHTS = "10.0, 5.0, 4.0, 3.0, 1.0"
+_REF_NAME_RE = re.compile(r"^\w{3,}$")
 
 
 @dataclass
@@ -208,25 +216,90 @@ def rrf(rankings: list[list[int]], k: int = RRF_K) -> dict[int, float]:
     return scores
 
 
-def fts_search(conn, repo: str, query: str, limit: int = 50) -> list[int]:
+def _scope_sql(
+    path_glob: str | None, lang: str | None, *, alias: str = "s."
+) -> tuple[str, list[str]]:
+    clauses: list[str] = []
+    params: list[str] = []
+    if path_glob:
+        clauses.append(f"{alias}path LIKE ? ESCAPE '\\'")
+        params.append(_glob_pattern(path_glob))
+    if lang:
+        clauses.append(f"{alias}lang = ?")
+        params.append(lang)
+    if not clauses:
+        return "", []
+    return " AND " + " AND ".join(clauses), params
+
+
+def fts_search(  # noqa: PLR0913 - explicit query and scope filters
+    conn,
+    repo: str,
+    query: str,
+    limit: int = 50,
+    *,
+    path_glob: str | None = None,
+    lang: str | None = None,
+) -> list[int]:
     terms = re.findall(r"\w{2,}", query)
     if not terms:
         return []
-    match = " OR ".join(f'"{term}"' for term in terms)
-    rows = conn.execute(
-        "SELECT s.id FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.rowid "
-        "WHERE symbols_fts MATCH ? AND s.repo = ? ORDER BY rank LIMIT ?",
-        (match, repo, limit),
-    ).fetchall()
-    return [row[0] for row in rows]
+    scope_sql, scope_params = _scope_sql(path_glob, lang)
+    sql = (
+        "SELECT s.id FROM symbols_fts JOIN symbols s ON s.id = symbols_fts.rowid "  # noqa: S608 - scope_sql has placeholders only
+        f"WHERE symbols_fts MATCH ? AND s.repo = ?{scope_sql} "
+        f"ORDER BY bm25(symbols_fts, {_FTS_WEIGHTS}) LIMIT ?"
+    )
+    quoted = [f'"{term}"' for term in terms]
+    if len(quoted) == 1:
+        rows = conn.execute(sql, (quoted[0], repo, *scope_params, limit)).fetchall()
+        return [row[0] for row in rows]
+    # Try conjunctive match first so long natural-language queries prioritize
+    # symbols matching all terms, then top up with disjunctive matches.
+    and_rows = conn.execute(sql, (" AND ".join(quoted), repo, *scope_params, limit)).fetchall()
+    ids = [row[0] for row in and_rows]
+    if len(ids) >= limit:
+        return ids
+    seen = set(ids)
+    or_rows = conn.execute(sql, (" OR ".join(quoted), repo, *scope_params, limit)).fetchall()
+    for (symbol_id,) in or_rows:
+        if symbol_id not in seen:
+            ids.append(symbol_id)
+            seen.add(symbol_id)
+            if len(ids) >= limit:
+                break
+    return ids
 
 
-def vec_search(conn, repo: str, vector, limit: int = 50) -> list[int]:
+def vec_search(  # noqa: PLR0913 - explicit query and scope filters
+    conn,
+    repo: str,
+    vector,
+    limit: int = 50,
+    *,
+    path_glob: str | None = None,
+    lang: str | None = None,
+) -> list[int]:
+    fetch_limit = min(limit * 4, 400) if (path_glob or lang) else limit
     rows = conn.execute(
         "SELECT symbol_id FROM symbols_vec WHERE repo = ? AND embedding MATCH ? AND k = ?",
-        (repo, vector, limit),
+        (repo, vector, fetch_limit),
     ).fetchall()
-    return [row[0] for row in rows]
+    ids = [row[0] for row in rows]
+    if not ids or (not path_glob and not lang):
+        return ids[:limit]
+    scope_sql, scope_params = _scope_sql(path_glob, lang)
+    allowed: set[int] = set()
+    for chunk in _chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        allowed.update(
+            row[0]
+            for row in conn.execute(
+                f"SELECT s.id FROM symbols s WHERE s.repo = ? AND s.id IN ({marks}){scope_sql}",  # noqa: S608 - marks and scope_sql are placeholders only
+                (repo, *chunk, *scope_params),
+            )
+        )
+    return [symbol_id for symbol_id in ids if symbol_id in allowed][:limit]
 
 
 def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retrieval stages
@@ -246,6 +319,8 @@ def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retriev
     exact_dispatch: bool = True,
     deadline_seconds: float | None = None,
     dense_expected: bool = True,
+    path_glob: str | None = None,
+    lang: str | None = None,
 ) -> SearchReport:
     """Run the retrieval pipeline; ``k`` only truncates the returned candidates.
 
@@ -268,7 +343,7 @@ def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retriev
     stage_seconds: dict[str, float] = {}
     started = time.perf_counter()
     if exact_dispatch:
-        exact = _exact_match(conn, repo, query)
+        exact = _exact_match(conn, repo, query, path_glob=path_glob, lang=lang)
         if intent == "tests":
             # the tests intent must not bypass the role restriction via an
             # exact production-symbol hit
@@ -282,7 +357,9 @@ def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retriev
     # the deadline covers generative expansion too, not only embedding and
     # reranking: a slow expander must not overrun the budget
     with _budgeted_stage(stage_seconds, "expand", deadline):
+        warnings_before = len(warnings)
         queries = _expand_queries(query, expand_fn, warnings)
+        expand_used = expand_fn is not None and len(warnings) == warnings_before
     # without generative expansion only the raw query is embedded; the cheap
     # lexical variants serve the FTS channel alone
     embedded_queries = queries if expand_fn is not None else queries[:1]
@@ -304,7 +381,17 @@ def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retriev
         degradation_reasons.append(DEADLINE_FALLBACK)
         query_vectors = []
     started = time.perf_counter()
-    retrieval = _retrieve(conn, repo, query, queries, query_vectors, pool_expansion, limit)
+    retrieval = _retrieve(
+        conn,
+        repo,
+        query,
+        queries,
+        query_vectors,
+        pool_expansion,
+        limit,
+        path_glob=path_glob,
+        lang=lang,
+    )
     stage_seconds["retrieve"] = time.perf_counter() - started
     if query_vectors and retrieval.symbol_count and not retrieval.vectorized_count:
         warnings.append(
@@ -353,9 +440,10 @@ def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retriev
     rerank_order = (
         [pool[index][0] for index in rerank_indices] if rerank_indices is not None else None
     )
+    top_candidates = _attach_ref_counts(conn, repo, candidates[:k])
     current_head = observed_head(repo)
     return SearchReport(
-        candidates=candidates[:k],
+        candidates=top_candidates,
         warnings=warnings,
         symbol_count=retrieval.symbol_count,
         head=retrieval.head,
@@ -376,7 +464,12 @@ def search(  # noqa: C901, PLR0912, PLR0913, PLR0915, PLR0917 - explicit retriev
         epoch=retrieval.epoch,
         degraded=bool(degradation_reasons),
         degradation_reasons=degradation_reasons,
-        stages_used=["lexical", *(["dense"] if query_vectors else [])],
+        stages_used=[
+            *(["expand"] if expand_used else []),
+            "lexical",
+            *(["dense"] if query_vectors else []),
+            *(["rerank"] if rerank_indices is not None else []),
+        ],
     )
 
 
@@ -398,19 +491,41 @@ class _Retrieval:
 
 
 def _retrieve(  # noqa: PLR0913, PLR0917 - retrieval pipeline takes explicit per-stage collaborators
-    conn, repo, query, queries, query_vectors, pool_expansion, limit
+    conn,
+    repo,
+    query,
+    queries,
+    query_vectors,
+    pool_expansion,
+    limit,
+    *,
+    path_glob: str | None = None,
+    lang: str | None = None,
 ) -> _Retrieval:
     if conn.in_transaction:
         raise RuntimeError("search requires a connection with no open transaction")
     conn.execute("BEGIN")
     try:
-        fts_rankings = [fts_search(conn, repo, q, limit) for q in queries]
-        vec_rankings = [vec_search(conn, repo, vector, limit) for vector in query_vectors]
+        fts_rankings = [
+            fts_search(conn, repo, q, limit, path_glob=path_glob, lang=lang) for q in queries
+        ]
+        vec_rankings = [
+            vec_search(conn, repo, vector, limit, path_glob=path_glob, lang=lang)
+            for vector in query_vectors
+        ]
         scores = rrf([*fts_rankings, *vec_rankings])
         top = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
         rows = _fetch(conn, [symbol_id for symbol_id, _ in top], repo)
         expansion = (
-            _expand_pool(conn, repo, query, query_vectors[0] if query_vectors else None, top)
+            _expand_pool(
+                conn,
+                repo,
+                query,
+                query_vectors[0] if query_vectors else None,
+                top,
+                path_glob=path_glob,
+                lang=lang,
+            )
             if pool_expansion
             else []
         )
@@ -487,7 +602,14 @@ def _lexical_variants(query: str) -> list[str]:
     return variants[:8]
 
 
-def _exact_match(conn, repo: str, query: str) -> list[tuple]:
+def _exact_match(
+    conn,
+    repo: str,
+    query: str,
+    *,
+    path_glob: str | None = None,
+    lang: str | None = None,
+) -> list[tuple]:
     """Rows whose name or qualname equals the whole query, bounded.
 
     A fuzzy intent must not fall into the exact path through one shared word:
@@ -496,11 +618,12 @@ def _exact_match(conn, repo: str, query: str) -> list[tuple]:
     stripped = query.strip()
     if not stripped or len(stripped) > 200 or not re.fullmatch(r"[\w.]+", stripped):
         return []
+    scope_sql, scope_params = _scope_sql(path_glob, lang, alias="")
     return conn.execute(
         f"SELECT {_COLUMNS} FROM symbols "  # noqa: S608 - no user input in the statement
-        "WHERE repo = ? AND (qualname = ? OR name = ?) "
+        f"WHERE repo = ? AND (qualname = ? OR name = ?){scope_sql} "
         "ORDER BY length(qualname), path, line LIMIT 10",
-        (repo, stripped, stripped),
+        (repo, stripped, stripped, *scope_params),
     ).fetchall()
 
 
@@ -510,10 +633,11 @@ def _exact_report(  # noqa: PLR0913, PLR0917 - report construction takes the ful
     candidates = [_candidate_from_row(row, 1.0) for row in rows]
     if intent == "implementation":
         candidates = _prefer_production(candidates)
+    top_candidates = _attach_ref_counts(conn, repo, candidates[:k])
     head, indexed_at, epoch = repo_meta(conn, repo)
     symbol_count = _symbol_count(conn, repo)
     return SearchReport(
-        candidates=candidates[:k],
+        candidates=top_candidates,
         pool=candidates,
         warnings=warnings,
         symbol_count=symbol_count,
@@ -539,16 +663,43 @@ def _exact_report(  # noqa: PLR0913, PLR0917 - report construction takes the ful
 
 
 _ROLE_PRIOR = 0.01
+_VISIBILITY_PRIOR = 0.005
 
 
 def _prefer_production(candidates: list[Candidate]) -> list[Candidate]:
-    """Tiny stable production prior: reorders only comparable relevance."""
+    """Tiny stable production + visibility prior: reorders only comparable relevance."""
     return sorted(
         candidates,
         key=lambda candidate: (
-            -(candidate.score + (_ROLE_PRIOR if candidate.source_role == "production" else 0.0)),
+            -(
+                candidate.score
+                + (_ROLE_PRIOR if candidate.source_role == "production" else 0.0)
+                + (_VISIBILITY_PRIOR if candidate.visibility == "public" else 0.0)
+            ),
         ),
     )
+
+
+def _attach_ref_counts(conn, repo: str, candidates: list[Candidate]) -> list[Candidate]:
+    """Count distinct other files whose indexed symbols mention each candidate name."""
+    cache: dict[tuple[str, str], int] = {}
+    enriched: list[Candidate] = []
+    for candidate in candidates:
+        name = candidate.name
+        key = (name, candidate.path)
+        if key not in cache:
+            if _REF_NAME_RE.match(name):
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT s.path) FROM symbols_fts "
+                    "JOIN symbols s ON s.id = symbols_fts.rowid "
+                    "WHERE symbols_fts MATCH ? AND s.repo = ? AND s.path != ?",
+                    (f'{{search_text signature}} : "{name}"', repo, candidate.path),
+                ).fetchone()
+                cache[key] = row[0] if row else 0
+            else:
+                cache[key] = 0
+        enriched.append(replace(candidate, ref_count=cache[key]))
+    return enriched
 
 
 def _embed_queries(  # noqa: PLR0913 - pipeline stage takes its explicit collaborators
@@ -633,10 +784,20 @@ def _candidate_from_row(row: tuple, score: float) -> Candidate:
         body=row[11],
         source_role=row[12],
         score=score,
+        visibility=row[13],
     )
 
 
-def _expand_pool(conn, repo, query, query_vector, top) -> list[tuple[int, tuple]]:
+def _expand_pool(  # noqa: PLR0913 - mirrors retrieval collaborators
+    conn,
+    repo,
+    query,
+    query_vector,
+    top,
+    *,
+    path_glob: str | None = None,
+    lang: str | None = None,
+) -> list[tuple[int, tuple]]:
     """Add suitable owners from files the fused ranking already found.
 
     A file with symbols in the candidate pool is "found"; its remaining
@@ -657,7 +818,14 @@ def _expand_pool(conn, repo, query, query_vector, top) -> list[tuple[int, tuple]
             break
         quota = min(EXPANSION_FILE_QUOTA, EXPANSION_LIMIT - len(expanded))
         for symbol_id, row in _file_expansions(
-            conn, repo, path, pool_ids | seen, terms, query_vector
+            conn,
+            repo,
+            path,
+            pool_ids | seen,
+            terms,
+            query_vector,
+            path_glob=path_glob,
+            lang=lang,
         )[:quota]:
             expanded.append((symbol_id, row))
             seen.add(symbol_id)
@@ -692,13 +860,22 @@ def _file_order(conn, pool) -> list[str]:
 
 
 def _file_expansions(  # noqa: PLR0913, PLR0917 - same explicit-collaborator shape as search()
-    conn, repo, path, exclude, terms, query_vector
+    conn,
+    repo,
+    path,
+    exclude,
+    terms,
+    query_vector,
+    *,
+    path_glob: str | None = None,
+    lang: str | None = None,
 ) -> list[tuple[int, tuple]]:
+    scope_sql, scope_params = _scope_sql(path_glob, lang, alias="")
     rows = [
         row
         for row in conn.execute(
-            f"SELECT {_COLUMNS} FROM symbols WHERE repo = ? AND path = ?",  # noqa: S608 - _COLUMNS is a fixed column list
-            (repo, path),
+            f"SELECT {_COLUMNS} FROM symbols WHERE repo = ? AND path = ?{scope_sql}",  # noqa: S608 - _COLUMNS and scope_sql have no user input
+            (repo, path, *scope_params),
         )
         if row[0] not in exclude
     ]
@@ -786,9 +963,11 @@ _QUERY_TERMS = re.compile(r"\w{2,}")
 def _fallback_rank(candidates: list[Candidate], query: str) -> list[Candidate]:
     """Deterministic ranking used when the reranker is unavailable."""
     terms = [term.lower() for term in _QUERY_TERMS.findall(query)]
+    term_set = set(terms)
     scored = []
     for candidate in candidates:
         qualname = candidate.qualname.lower()
+        qual_tokens = set(re.findall(r"[a-z0-9]+", qualname))
         path = candidate.path.lower()
         body = candidate.body.lower()
         score = 0.0
@@ -800,8 +979,12 @@ def _fallback_rank(candidates: list[Candidate], query: str) -> list[Candidate]:
             if term in path:
                 score += 0.5
             score += min(body.count(term), 3) * 0.25
+        if term_set and qual_tokens == term_set:
+            score += 2.0
         if candidate.source_role == "production":
             score += _ROLE_PRIOR
+        if candidate.visibility == "public":
+            score += 0.5
         scored.append(replace(candidate, score=score))
     return sorted(scored, key=lambda candidate: candidate.score, reverse=True)
 
@@ -848,8 +1031,15 @@ def format_report(report: SearchReport) -> str:
             "'priorart index <repo>'."
         )
     for position, candidate in enumerate(report.candidates, 1):
+        tags: list[str] = []
+        if candidate.visibility == "private":
+            tags.append("private")
+        if candidate.ref_count:
+            tags.append(f"{candidate.ref_count} refs")
+        suffix = f" [{', '.join(tags)}]" if tags else ""
         lines.append(
-            f"{position}. {candidate.path}:{candidate.line} {candidate.kind} `{candidate.qualname}`"
+            f"{position}. {candidate.path}:{candidate.line} {candidate.kind} "
+            f"`{candidate.qualname}`{suffix}"
         )
         if candidate.signature:
             lines.append(f"   {candidate.signature.strip()[:160]}")
